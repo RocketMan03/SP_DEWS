@@ -72,10 +72,11 @@ def centers_and_sizes(boxes):
     return c, s
 
 
-def stereo_match(geo, bl, br, y_tol, max_range_m, min_range_m):
+def stereo_match(geo, bl, br, y_tol, max_range_m, min_range_m, why=None):
     """
     왼쪽 박스마다 오른쪽 짝 찾기. 평행화되면 같은 물체는 y가 같고 x는 왼쪽이 더 큼(시차>0)
     returns: 왼쪽 박스별 (거리 m 또는 nan), 평행화된 왼쪽 중심
+    why: 리스트를 주면 짝을 못 찾은 왼쪽 박스마다 이유를 한 줄씩 넣어줌 (--stereo-debug)
     """
     nL = len(bl)
     dist = np.full(nL, np.nan)
@@ -105,6 +106,18 @@ def stereo_match(geo, bl, br, y_tol, max_range_m, min_range_m):
             continue
         used_l.add(i); used_r.add(j)
         dist[i] = geo.depth(d)
+    if why is not None:
+        for i in range(nL):
+            if np.isfinite(dist[i]):
+                continue
+            j = int(np.argmin(np.abs(rl[i, 1] - rr[:, 1])))     # 높이가 제일 비슷한 오른쪽 박스 기준으로 설명
+            dy, d = abs(rl[i, 1] - rr[j, 1]), rl[i, 0] - rr[j, 0]
+            ratio, tol = sl[i] / max(sr[j], 1e-6), y_tol + 0.1 * sl[i]
+            z = f"{geo.depth(d):.2f}m" if d > 0 else "음수 → 좌우 바뀐 듯 (--swap)"
+            why.append(f"높이차 {dy:.1f}px{'✗' if dy > tol else ''} (허용 {tol:.1f}) / "
+                       f"시차 {d:.0f}px = {z}{'✗' if not d_min <= d <= d_max else ''} "
+                       f"(허용 {min_range_m:g}~{max_range_m:g}m) / "
+                       f"크기비 {ratio:.2f}{'✗' if not 0.6 < ratio < 1.66 else ''}")
     return dist, rl
 
 
@@ -220,6 +233,11 @@ def main():
     ap.add_argument("--max-skew", type=float, default=10.0, help="좌우 시간차가 이 이상(ms)이면 스테레오 안 씀")
     ap.add_argument("--y-tol", type=float, default=6.0, help="좌우 짝 찾을 때 허용 y 오차(px)")
     ap.add_argument("--max-range", type=float, default=150.0)
+    ap.add_argument("--min-range", type=float, default=1.0,
+                    help="이보다 가까우면 스테레오 안 씀(m). 실내에서 가까이 시험하면 0.3")
+    ap.add_argument("--stereo-debug", action="store_true", help="스테레오 실패 이유를 1초마다 출력")
+    ap.add_argument("--right-conf", type=float, default=0.2,
+                    help="오른쪽 카메라 검출 기준. 왼쪽에 잡힌 것의 짝 찾기용이라 --conf보다 낮게")
     ap.add_argument("--warn-m", type=float, default=20.0)
     ap.add_argument("--watch-m", type=float, default=40.0)
     ap.add_argument("--approach-mps", type=float, default=2.0)
@@ -278,7 +296,7 @@ def main():
         writers = [cv2.VideoWriter(f"{args.record}/{stamp}_{s}.mp4", four, args.fps, geo.size)
                    for s in ("left", "right")]
 
-    fps, t_prev = 0.0, time.time()
+    fps, t_prev, dbg_t = 0.0, time.time(), 0.0
     try:
         while True:
             l, r, skew, t_cap = cam.read()
@@ -289,11 +307,28 @@ def main():
 
             bl, sl, kl = det.detect(l)
             if len(bl) and skew <= args.max_skew:
-                br, _, _ = det.detect(r)
+                # 오른쪽은 짝 찾기용 → 기준을 낮춤 (높이·시차·크기가 맞아야 짝이 되므로 오탐이 거리로 안 새어 나감)
+                c0 = getattr(det, "conf", None)
+                if c0 is not None:
+                    det.conf = min(c0, args.right_conf)
+                try:
+                    br, _, _ = det.detect(r)
+                finally:
+                    if c0 is not None:
+                        det.conf = c0
             else:
                 br = np.zeros((0, 4))
 
-            dist, rect_c = stereo_match(geo, bl, br, args.y_tol, args.max_range, 1.0)
+            why = [] if args.stereo_debug else None
+            dist, rect_c = stereo_match(geo, bl, br, args.y_tol, args.max_range, args.min_range, why)
+            if why is not None and len(bl) and time.time() - dbg_t >= 1.0:   # 스테레오가 왜 안 되는지
+                dbg_t = time.time()
+                if skew > args.max_skew:
+                    print(f"[stereo] skew {skew:.1f}ms > {args.max_skew:g}ms → 이번 프레임은 스테레오 건너뜀")
+                elif not len(br):
+                    print(f"[stereo] 왼쪽 {len(bl)}개 검출, 오른쪽 카메라는 0개 → 짝 없음")
+                for k, w in enumerate(why):
+                    print(f"[stereo] 왼쪽 {len(bl)}·오른쪽 {len(br)} | 박스{k}: {w}")
             src = np.where(np.isfinite(dist), "stereo", "mono")
             if len(bl):
                 _, size_px = centers_and_sizes(bl)
