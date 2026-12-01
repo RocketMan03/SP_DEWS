@@ -1,27 +1,25 @@
 #!/usr/bin/env python3
 """
-드론 탐지 + 경고 (라즈베리파이 5 + AI HAT / 맥·PC 테스트 겸용)
+드론 탐지 부품 (라즈베리파이 5 + AI HAT / 맥·PC 테스트 겸용)
+검출기·카메라·단안 판정·부저/UDP 경고. 메인 루프는 modules/run.py (--mode mono)
 
   # Pi + Hailo
   python3 detect_pi.py --backend hailo --hef drone.hef --source picam --show
   # 맥/PC 웹캠 테스트 (Hailo 없이)
   python3 detect_pi.py --backend ultralytics --weights best.pt --source 0 --show
+  (= python3 ../../modules/run.py --mode mono ...)
 
 경고 레벨: 0 CLEAR / 1 DETECTED(추적 확정) / 2 WARNING(접근 중 or 가까움)
 """
-import argparse
 import json
 import socket
+import sys
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 
 import cv2
 import numpy as np
-import supervision as sv
-from trackers import ByteTrackTracker
-
-from lcd_ui import make_lcd
-from video_link import make_video_link
 
 LEVEL_NAME = {0: "CLEAR", 1: "DETECTED", 2: "WARNING"}
 LEVEL_COLOR = {0: (0, 200, 0), 1: (0, 200, 255), 2: (0, 0, 255)}  # BGR
@@ -320,86 +318,9 @@ def draw(frame, tracks, level, fps):
                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, LEVEL_COLOR[level], 2)
 
 
-# ---------------------------------------------------------------- main
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--backend", choices=["hailo", "ultralytics"], default="hailo")
-    ap.add_argument("--hef", default="drone.hef")
-    ap.add_argument("--weights", default="best.pt")
-    ap.add_argument("--source", default="picam", help="picam / 0(웹캠) / 영상 경로")
-    ap.add_argument("--width", type=int, default=1280)
-    ap.add_argument("--height", type=int, default=720)
-    ap.add_argument("--imgsz", type=int, default=640)
-    ap.add_argument("--conf", type=float, default=0.35)
-    ap.add_argument("--max-box", type=float, default=0.5, help="화면 폭·높이의 이 비율보다 큰 박스는 오탐으로 버림")
-    ap.add_argument("--tile", action="store_true", help="먼 드론용: 화면을 조각내서 검출 (드론 1.8배 크게, 대신 느려짐)")
-    ap.add_argument("--fps", type=int, default=30, help="트래커에 알려줄 대략적 프레임레이트")
-    ap.add_argument("--min-hits", type=int, default=5)
-    ap.add_argument("--near-area", type=float, default=0.02)
-    ap.add_argument("--udp", default=None, help="경고 JSON 보낼 곳 host:port")
-    ap.add_argument("--buzzer-pin", type=int, default=None, help="GPIO 번호 (예: 18, 17은 E22 AUX라 안 됨)")
-    ap.add_argument("--show", action="store_true")
-    ap.add_argument("--lcd", nargs="?", const="0x27", default=None, metavar="ADDR",
-                    help="1602 I2C LCD 상태 화면 (주소 기본 0x27, fake = 터미널 미리보기)")
-    ap.add_argument("--lcd-no-blink", action="store_true", help="WARNING 때 LCD 백라이트 안 깜빡임")
-    ap.add_argument("--video-link", nargs="?", const=8090, type=int, default=None, metavar="PORT",
-                    help="Wi-Fi 영상 송출 (지휘소 gui.py가 받음, 기본 포트 8090)")
-    args = ap.parse_args()
-    check_buzzer_pin(ap, args.buzzer_pin, lcd=bool(args.lcd) and str(args.lcd).lower() != "fake")
-
-    lcd = make_lcd(args.lcd, blink=not args.lcd_no_blink)
-    lcd.message("SP_DEWS mono", "model loading")
-    det = (HailoDetector(args.hef, args.conf) if args.backend == "hailo"
-           else UltralyticsDetector(args.weights, args.imgsz, args.conf))
-    if args.tile:
-        det = TiledDetector(det)
-    lcd.message("SP_DEWS mono", "camera start")
-    cam = Camera(args.source, (args.width, args.height))
-    # 작은 드론은 신뢰도가 낮게 나오는 경우가 많아서 기본값(0.7)보다 낮춤
-    tracker = ByteTrackTracker(frame_rate=args.fps, track_activation_threshold=0.35,
-                               high_conf_det_threshold=0.4, lost_track_buffer=args.fps)
-    judge = ThreatJudge(min_hits=args.min_hits, near_area=args.near_area)
-    alerter = Alerter(args.udp, args.buzzer_pin)
-    vlink = make_video_link(args.video_link)
-
-    fps, t_prev = 0.0, time.time()
-    try:
-        while True:
-            frame = cam.read()
-            if frame is None:
-                break
-            boxes, scores, classes = drop_huge(*det.detect(frame), frame.shape, args.max_box)
-            if len(boxes):
-                dets = sv.Detections(xyxy=boxes.astype(np.float32),
-                                     confidence=scores.astype(np.float32),
-                                     class_id=classes.astype(int))
-            else:
-                dets = sv.Detections.empty()
-            dets = tracker.update(dets)
-
-            now = time.time()
-            level, tracks = judge.update(dets, frame.shape[:2], now)
-            alerter.update(level, tracks, now)
-
-            fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
-            t_prev = now
-            lcd.update(level, tracks, fps)   # 저장만 하고 바로 리턴 (LCD 쓰기는 별도 스레드)
-            vlink.push(frame.copy() if args.show else frame, level, tracks)   # --show는 frame에 바로 그려서 복사본
-            if args.show:
-                draw(frame, tracks, level, fps)
-                cv2.imshow("drone", frame)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    break
-    except KeyboardInterrupt:
-        pass
-    finally:
-        lcd.close()                      # LCD에 stopped / ERR 남김
-        vlink.close()                    # 녹화 중이던 경고 클립은 저장하고 끝냄
-        alerter.close()
-        cam.close()
-        det.close()
-        cv2.destroyAllWindows()
-
-
+# ---------------------------------------------------------------- 실행
 if __name__ == "__main__":
-    main()
+    # 메인 루프는 modules/run.py로 옮김. 예전 명령도 그대로 되게 --mode mono로 넘겨줌
+    sys.path.append(str(Path(__file__).resolve().parents[2] / "modules"))
+    import run
+    run.main(["--mode", "mono"] + sys.argv[1:])

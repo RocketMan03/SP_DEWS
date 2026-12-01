@@ -4,11 +4,12 @@
 train/   학습 + export
 tools/   데이터셋 → YOLO 포맷 변환
 pi/
-  detect_pi.py       카메라 1대 버전 (bbox 크기로 경고)
+  detect_pi.py       카메라 1대 부품 (bbox 크기로 경고) — 실행은 modules/run.py --mode mono
   stereo_cam.py      카메라 2대 동시 캡처 (초점 무한대 고정, 동기화)
   capture_calib.py   캘리브레이션 사진 촬영
   calibrate.py       스테레오 캘리브레이션 → stereo_calib.npz
-  detect_stereo.py   스테레오 탐지 + 거리/접근속도 경고  ← 메인
+  detect_stereo.py   스테레오 부품 (거리/접근속도 경고) — 실행은 modules/run.py --mode stereo  ← 메인
+                     (메인 루프는 modules/run.py로 옮김. 이 폴더에서 python3 detect_*.py ... 로 실행해도 그대로 넘어감)
   udp_receiver.py    아이폰 경고 수신
   lcd_ui.py          1602 LCD 상태 화면 (detect_*.py --lcd)
   video_link.py      Wi-Fi 영상 송출 (detect_*.py --video-link)

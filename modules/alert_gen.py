@@ -1,10 +1,10 @@
 """
 alert_gen.py — 경보 생성 (⑥, 관측소): 탐지·판정 결과 → LoRa 경보 (AlertTx 큐)
 
-  python3 detect_stereo.py ... --lora           탐지하면서 지휘소로 LoRa 경보 (E22 /dev/serial0, 관측소 번호 --node-id)
+  python3 run.py --mode stereo|mono ... --lora  탐지하면서 지휘소로 LoRa 경보 (E22 /dev/serial0, 관측소 번호 --node-id)
   python alert_gen.py                           자체 시험 (하드웨어 없음, 실제 AlertTx/AlertRx + 가짜 E22)
 
-입력: detect_stereo.RangeJudge가 매 프레임 주는 tracks
+입력: run.py가 매 프레임 주는 tracks (stereo = RangeJudge, mono = ThreatJudge + bbox 크기 거리 추정)
   {id, dist_m, src("stereo"|"mono"), closing_mps, tta_s, az_deg, el_deg, level(1 감지, 2 WARNING)}
   탐지 루프에서 바로 부름. 큐에 넣기만 해서 금방 끝나므로 ⑤ → ⑥ 사이 Mailbox는 필요 없음
 출력: AlertTx.submit() — 큐에 넣기만 함 (송신·ACK·재전송은 alert_tx의 LoRa 스레드)

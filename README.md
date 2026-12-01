@@ -11,10 +11,10 @@
 ## 1. 시스템 구조와 담당
 
 ```
-[관측소 Pi]  detect_stereo.py → alert_gen.py → alert_tx.py → protocol.py → e22.py ──LoRa 900MHz──┐
+[관측소 Pi]  run.py (--mode stereo|mono) → alert_gen.py → alert_tx.py → protocol.py → e22.py ──LoRa 900MHz──┐
 [지휘소 PC]  alert_rx.py → protocol.py → e22.py ←─────────────────────────────────────────────────┘
                  └→ (UDP JSON) → gui.py
-[관측소 Pi]  detect_stereo.py --video-link (video_link.py) ──Wi-Fi: 라이브 영상·경고 클립──→ gui.py
+[관측소 Pi]  run.py --video-link (video_link.py) ──Wi-Fi: 라이브 영상·경고 클립──→ gui.py
 ```
 
 | 블록                  | 내용                                 | 담당             |
@@ -37,9 +37,10 @@
 
 | 파일                    | 실행 방식                                            | 상태                    | 설명                                               |
 | ----------------------- | ---------------------------------------------------- | ----------------------- | -------------------------------------------------- |
+| `run.py`              | 직접 실행 (`--mode stereo` / `--mode mono`)          | 작성, 가짜 영상·검출기로 두 모드 시험 통과 | 관측소 메인 루프: 카메라 → 검출 → 추적 → 판정 → LoRa·LCD·영상·부저. 탐지 부품은 `yolo_module/pi/detect_*.py`에서 가져옴 (예전 `detect_*.py` 실행 명령도 여기로 넘어옴) |
 | `protocol.py`         | import (자체 시험: `python protocol.py`)           | 완료, 자체 시험 통과    | 패킷 포장·개봉, CRC-16, 스트림 파서, seq 카운터   |
 | `e22.py`              | import (설정 도구: `python e22.py --read/--write`, 자체 시험: `--test`) | 작성 완료, 실기 시험 전 | 모드 전환(M0/M1), AUX 대기, 송수신, 레지스터 설정  |
-| `alert_gen.py`        | import (`detect_stereo.py --lora`, 자체 시험: `python alert_gen.py`) | 작성 (임시, 호재 확인 필요), 자체 시험 통과 | 관측소 경보 생성: 탐지 결과 → 관심·경계·위험 → 전송 정책대로 `AlertTx` 큐, 표적 없으면 생존 신호 |
+| `alert_gen.py`        | import (`run.py --lora`, 자체 시험: `python alert_gen.py`) | 작성 (임시, 호재 확인 필요), 자체 시험 통과 | 관측소 경보 생성: 탐지 결과 → 관심·경계·위험 → 전송 정책대로 `AlertTx` 큐, 표적 없으면 생존 신호 |
 | `alert_tx.py`         | import (실기 시험: `python alert_tx.py`)           | 작성 완료, 실기 시험 전 | 관측소 송신: 우선순위 TX 큐 + LoRa 스레드, ACK 대기·재전송 |
 | `alert_rx.py`         | 직접 실행                                            | 작성 완료, 실기 시험 전 | 지휘소 수신: ACK 회신, `(node_id, seq)` 중복 제거, GUI로 UDP JSON |
 | `test/test_alert.py`  | 직접 실행 (하드웨어 불필요)                          | 통과                    | 가짜 E22 2개로 우선순위·재전송·중복 제거·UDP 확인 |
@@ -174,7 +175,7 @@ GPIO 정리 (BCM): E22 = 14·15·17·22·27, LCD = 2·3 (I2C), **부저 = 18**. 
 | 4    | 수신 → 송신 순 | `python test/test_recv.py --raw` / `python test/test_send.py --raw` | `hello 0, 1, ...` 수신    |
 | 5    | 수신 → 송신 순 | `python test/test_recv.py` / `python test/test_send.py --count 100` | 패킷 출력, Ctrl+C 후 전달률 |
 | 6    | 수신 → 송신 순 | `python alert_rx.py` / `python alert_tx.py --count 20`  | ACK 20/20, 재전송 횟수 확인 |
-| 7    | 지휘소 → 관측소 | `python gui.py --lora COM4` / `python3 detect_stereo.py ... --lora --node-id 1` (`yolo_module/pi`) | 앱 머리줄 "● 관측소 1 정상", 드론 보이면 관심→경계→위험 |
+| 7    | 지휘소 → 관측소 | `python gui.py --lora COM4` / `python3 run.py --mode stereo ... --lora --node-id 1` (카메라 1대면 `--mode mono`) | 앱 머리줄 "● 관측소 1 정상", 드론 보이면 관심→경계→위험 |
 
 노트북은 `--no-gpio --port COM3`(또는 `/dev/ttyUSB0`)을 붙입니다.
 
