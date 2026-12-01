@@ -224,6 +224,70 @@ class Alerter:
             self.buzzer.off()
 
 
+class TiledDetector:
+    """먼(작은) 드론용 --tile: 화면 전체 + 좌우로 겹치는 정사각형 2조각을 따로 검출해서 합침
+    1280x720을 통째로 넣으면 모델 입력(640)에서 0.5배로 줄지만, 720x720 조각이면 0.89배 → 드론이 1.8배 크게 보임
+    대신 검출을 3번 해서 느려짐. 조각 경계에 잘린 박스는 버리고(다른 조각·전체에서 온전히 잡힘) 겹친 박스는 하나로"""
+
+    def __init__(self, det):
+        self.det = det
+
+    @property
+    def conf(self):                       # detect_stereo가 오른쪽 카메라 기준을 잠깐 바꿀 때 그대로 전달
+        return self.det.conf
+
+    @conf.setter
+    def conf(self, v):
+        self.det.conf = v
+
+    def detect(self, frame):
+        h, w = frame.shape[:2]
+        side = min(h, w)
+        parts = [self.det.detect(frame)]
+        for x0 in ([0, w - side] if w > side else []):
+            b, s, c = self.det.detect(np.ascontiguousarray(frame[:, x0:x0 + side]))
+            b = np.asarray(b, np.float64).reshape(-1, 4).copy()
+            b[:, [0, 2]] += x0
+            cut = ((x0 > 0) & (b[:, 0] <= x0 + 2)) | ((x0 + side < w) & (b[:, 2] >= x0 + side - 2))
+            parts.append((b[~cut], np.asarray(s)[~cut], np.asarray(c)[~cut]))
+        b = np.concatenate([np.asarray(p[0], np.float64).reshape(-1, 4) for p in parts])
+        s = np.concatenate([np.asarray(p[1], np.float64).reshape(-1) for p in parts])
+        c = np.concatenate([np.asarray(p[2]).reshape(-1).astype(int) for p in parts])
+        keep = _nms_min(b, s, 0.6)
+        return b[keep], s[keep], c[keep]
+
+    def close(self):
+        self.det.close()
+
+
+def _nms_min(b, s, thr):
+    """점수 높은 순으로 남기고, 겹침(교집합 ÷ 작은 박스 넓이)이 thr 넘는 건 버림 → 조각·전체에서 같은 드론이 두 번 나온 것 정리"""
+    order, keep = list(np.argsort(-s)), []
+    area = (b[:, 2] - b[:, 0]).clip(0) * (b[:, 3] - b[:, 1]).clip(0)
+    while order:
+        i = order.pop(0)
+        keep.append(i)
+        rest = []
+        for j in order:
+            iw = min(b[i, 2], b[j, 2]) - max(b[i, 0], b[j, 0])
+            ih = min(b[i, 3], b[j, 3]) - max(b[i, 1], b[j, 1])
+            inter = max(iw, 0.0) * max(ih, 0.0)
+            if inter / max(min(area[i], area[j]), 1e-6) <= thr:
+                rest.append(j)
+        order = rest
+    return np.array(keep, dtype=int)
+
+
+def drop_huge(boxes, scores, classes, frame_shape, max_frac):
+    """화면 폭·높이의 max_frac보다 큰 박스는 버림. 모델이 점수 낮게 화면 전체를 박스로 내는 경우가 있는데
+    (--conf 낮추면 통과됨), 경고 거리의 드론이 화면 절반을 덮을 일은 없음"""
+    if not len(boxes) or max_frac >= 1.0:
+        return boxes, scores, classes
+    h, w = frame_shape[:2]
+    keep = ((boxes[:, 2] - boxes[:, 0]) <= max_frac * w) & ((boxes[:, 3] - boxes[:, 1]) <= max_frac * h)
+    return boxes[keep], scores[keep], classes[keep]
+
+
 # 부저 핀이 다른 장치 핀과 겹치면 출력끼리 부딪혀 핀이 상할 수 있음 (BCM 번호, E22 배선은 루트 README 3-1)
 E22_PINS = {14: "E22 RXD (UART TX)", 15: "E22 TXD (UART RX)", 17: "E22 AUX", 22: "E22 M0", 27: "E22 M1"}
 LCD_PINS = {2: "LCD SDA (I2C)", 3: "LCD SCL (I2C)"}
@@ -267,6 +331,8 @@ def main():
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--conf", type=float, default=0.35)
+    ap.add_argument("--max-box", type=float, default=0.5, help="화면 폭·높이의 이 비율보다 큰 박스는 오탐으로 버림")
+    ap.add_argument("--tile", action="store_true", help="먼 드론용: 화면을 조각내서 검출 (드론 1.8배 크게, 대신 느려짐)")
     ap.add_argument("--fps", type=int, default=30, help="트래커에 알려줄 대략적 프레임레이트")
     ap.add_argument("--min-hits", type=int, default=5)
     ap.add_argument("--near-area", type=float, default=0.02)
@@ -285,6 +351,8 @@ def main():
     lcd.message("SP_DEWS mono", "model loading")
     det = (HailoDetector(args.hef, args.conf) if args.backend == "hailo"
            else UltralyticsDetector(args.weights, args.imgsz, args.conf))
+    if args.tile:
+        det = TiledDetector(det)
     lcd.message("SP_DEWS mono", "camera start")
     cam = Camera(args.source, (args.width, args.height))
     # 작은 드론은 신뢰도가 낮게 나오는 경우가 많아서 기본값(0.7)보다 낮춤
@@ -300,7 +368,7 @@ def main():
             frame = cam.read()
             if frame is None:
                 break
-            boxes, scores, classes = det.detect(frame)
+            boxes, scores, classes = drop_huge(*det.detect(frame), frame.shape, args.max_box)
             if len(boxes):
                 dets = sv.Detections(xyxy=boxes.astype(np.float32),
                                      confidence=scores.astype(np.float32),

@@ -30,7 +30,8 @@ import numpy as np
 import supervision as sv
 from trackers import ByteTrackTracker
 
-from detect_pi import HailoDetector, UltralyticsDetector, Alerter, LEVEL_NAME, LEVEL_COLOR, check_buzzer_pin
+from detect_pi import (HailoDetector, UltralyticsDetector, Alerter, LEVEL_NAME, LEVEL_COLOR, check_buzzer_pin,
+                       drop_huge, TiledDetector)
 from lcd_ui import make_lcd
 from video_link import make_video_link
 
@@ -229,6 +230,8 @@ def main():
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--conf", type=float, default=0.35)
+    ap.add_argument("--max-box", type=float, default=0.5, help="화면 폭·높이의 이 비율보다 큰 박스는 오탐으로 버림")
+    ap.add_argument("--tile", action="store_true", help="먼 드론용: 화면을 조각내서 검출 (드론 1.8배 크게, 대신 느려짐)")
     ap.add_argument("--drone-size", type=float, default=0.35, help="단안 추정용 드론 대각 크기(m)")
     ap.add_argument("--max-skew", type=float, default=10.0, help="좌우 시간차가 이 이상(ms)이면 스테레오 안 씀")
     ap.add_argument("--y-tol", type=float, default=6.0, help="좌우 짝 찾을 때 허용 y 오차(px)")
@@ -274,6 +277,8 @@ def main():
     lcd.message("SP_DEWS stereo", "model loading")
     det = (HailoDetector(args.hef, args.conf) if args.backend == "hailo"
            else UltralyticsDetector(args.weights, args.imgsz, args.conf))
+    if args.tile:
+        det = TiledDetector(det)
     tracker = ByteTrackTracker(frame_rate=args.fps, track_activation_threshold=0.35,
                                high_conf_det_threshold=0.4, lost_track_buffer=args.fps)
     judge = RangeJudge(min_hits=args.min_hits, warn_m=args.warn_m, watch_m=args.watch_m,
@@ -305,14 +310,14 @@ def main():
             if writers:
                 writers[0].write(l); writers[1].write(r)
 
-            bl, sl, kl = det.detect(l)
+            bl, sl, kl = drop_huge(*det.detect(l), l.shape, args.max_box)
             if len(bl) and skew <= args.max_skew:
                 # 오른쪽은 짝 찾기용 → 기준을 낮춤 (높이·시차·크기가 맞아야 짝이 되므로 오탐이 거리로 안 새어 나감)
                 c0 = getattr(det, "conf", None)
                 if c0 is not None:
                     det.conf = min(c0, args.right_conf)
                 try:
-                    br, _, _ = det.detect(r)
+                    br, _, _ = drop_huge(*det.detect(r), r.shape, args.max_box)
                 finally:
                     if c0 is not None:
                         det.conf = c0
